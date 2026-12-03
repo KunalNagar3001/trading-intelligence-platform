@@ -144,10 +144,175 @@ function Login({ onToken }) {
   );
 }
 
+// ---------- charts ----------
+// Click any symbol to open its price history (GET /api/charts/{symbol}?range=...). The server serves it from Yahoo
+// through a shared cache; the live WebSocket price, when there is one, replaces the last bar's close.
+const RANGES = [['1d', '1D'], ['5d', '5D'], ['1mo', '1M'], ['6mo', '6M'], ['1y', '1Y'], ['5y', '5Y']];
+const plain = (n) => Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+// Axis label for one bar, in the exchange's time zone (the server sends it, normally Asia/Kolkata).
+function axisTime(seconds, range, timeZone) {
+  const opts = range === '1d' ? { hour: '2-digit', minute: '2-digit', hour12: false }
+    : range === '5d' ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }
+    : range === '5y' ? { month: 'short', year: 'numeric' }
+    : range === '1mo' ? { day: 'numeric', month: 'short' }
+    : { day: 'numeric', month: 'short', year: '2-digit' };
+  return new Intl.DateTimeFormat('en-IN', { timeZone: timeZone || 'Asia/Kolkata', ...opts }).format(new Date(seconds * 1000));
+}
+
+// Full label for the bar under the pointer: date and time for intraday ranges, date only for daily and weekly bars.
+function detailTime(seconds, range, timeZone) {
+  const intraday = range === '1d' || range === '5d';
+  return new Intl.DateTimeFormat('en-IN', {
+    timeZone: timeZone || 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
+    ...(intraday && { hour: '2-digit', minute: '2-digit', hour12: false }),
+  }).format(new Date(seconds * 1000));
+}
+
+function SymbolLink({ symbol, onOpen }) {
+  return <button type="button" className="linklike" title={`Open chart for ${symbol}`} onClick={() => onOpen(symbol)}>{symbol}</button>;
+}
+
+function ChartModal({ symbol, buyPrice, prices, call, onClose }) {
+  const [range, setRange] = useState('1d');
+  const [chart, setChart] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [hover, setHover] = useState(null); // index of the bar under the pointer
+  const svgRef = useRef(null);
+
+  useEffect(() => {
+    let current = true; // ignore an answer that arrives after the range or symbol has changed
+    setLoading(true); setError(''); setHover(null);
+    call(`/api/charts/${encodeURIComponent(symbol)}?range=${range}`)
+      .then((data) => { if (current) { setChart(data); setLoading(false); } })
+      .catch((err) => { if (current) { setChart(null); setError(err.message); setLoading(false); } });
+    return () => { current = false; };
+  }, [call, symbol, range]);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  // The live price replaces the close (and widens the high or low) of the newest bar.
+  const live = prices[symbol]?.price;
+  const bars = chart?.points ?? [];
+  const points = bars.length && live != null
+    ? [...bars.slice(0, -1), { ...bars[bars.length - 1], close: live,
+        high: Math.max(bars[bars.length - 1].high, live), low: Math.min(bars[bars.length - 1].low, live) }]
+    : bars;
+
+  const last = points.length ? points[points.length - 1].close : null;
+  const base = chart?.previousClose ?? (points.length ? points[0].close : null);
+  const change = last != null && base != null ? last - base : null;
+  const changePct = change != null && base ? (change / base) * 100 : null;
+  const color = change == null || change >= 0 ? 'var(--gain)' : 'var(--loss)';
+  const rangeLabel = RANGES.find(([value]) => value === range)[1];
+
+  // Drawing area: equal spacing per bar, so overnight and weekend gaps do not leave holes.
+  const W = 640, H = 260, pad = { top: 12, right: 66, bottom: 24, left: 8 };
+  const innerW = W - pad.left - pad.right, innerH = H - pad.top - pad.bottom;
+  const showBuy = Number.isFinite(buyPrice) && buyPrice > 0;
+  const closes = points.map((p) => p.close);
+  let lo = Math.min(...closes, ...(showBuy ? [buyPrice] : []));
+  let hi = Math.max(...closes, ...(showBuy ? [buyPrice] : []));
+  if (hi === lo) { lo -= 1; hi += 1; }
+  const margin = (hi - lo) * 0.06; lo -= margin; hi += margin;
+  const x = (i) => pad.left + (points.length === 1 ? innerW / 2 : (i / (points.length - 1)) * innerW);
+  const y = (v) => pad.top + (1 - (v - lo) / (hi - lo)) * innerH;
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.close).toFixed(1)}`).join(' ');
+  const area = `${line} L${x(points.length - 1).toFixed(1)},${pad.top + innerH} L${x(0).toFixed(1)},${pad.top + innerH} Z`;
+
+  const onMove = (e) => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width || points.length === 0) return;
+    const px = ((e.clientX - rect.left) / rect.width) * W;
+    const index = Math.round(((px - pad.left) / innerW) * (points.length - 1));
+    setHover(Math.min(points.length - 1, Math.max(0, index)));
+  };
+
+  const shown = points.length ? points[hover ?? points.length - 1] : null;
+  const high = points.length ? Math.max(...points.map((p) => p.high)) : null;
+  const low = points.length ? Math.min(...points.map((p) => p.low)) : null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal panel" role="dialog" aria-label={`${symbol} chart`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <div>
+            <h2>{symbol}</h2>
+            {last != null && (
+              <div className="num price-line">
+                {money(last)}
+                {change != null && <span className={tone(change)}> {change >= 0 ? '+' : ''}{plain(change)} ({pct(changePct)})</span>}
+                <small>{rangeLabel} change</small>
+              </div>)}
+          </div>
+          <button type="button" className="ghost" aria-label="Close chart" onClick={onClose}>✕</button>
+        </div>
+
+        <div className="tabs">
+          {RANGES.map(([value, label]) => (
+            <button key={value} type="button" className={value === range ? 'tab active' : 'tab'} onClick={() => setRange(value)}>{label}</button>))}
+        </div>
+
+        {error && <p className="err">{error}</p>}
+        {loading && !chart && <p className="empty">Loading chart…</p>}
+        {points.length > 0 && (
+          <div className={loading ? 'chart-box dim' : 'chart-box'}>
+            <svg ref={svgRef} viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${symbol} price chart, ${rangeLabel}`}
+              onPointerMove={onMove} onPointerLeave={() => setHover(null)}>
+              <defs>
+                <linearGradient id="chart-fill" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0" style={{ stopColor: color, stopOpacity: 0.25 }} />
+                  <stop offset="1" style={{ stopColor: color, stopOpacity: 0 }} />
+                </linearGradient>
+              </defs>
+              {[hi, (hi + lo) / 2, lo].map((v) => (
+                <g key={v}>
+                  <line className="grid-line" x1={pad.left} x2={W - pad.right} y1={y(v)} y2={y(v)} />
+                  <text className="chart-axis" x={W - pad.right + 6} y={y(v) + 4}>{plain(v)}</text>
+                </g>))}
+              {[0, Math.floor((points.length - 1) / 2), points.length - 1].map((i, n) => (
+                <text key={n} className="chart-axis" y={H - 6} x={x(i)} textAnchor={n === 0 ? 'start' : n === 2 ? 'end' : 'middle'}>
+                  {axisTime(points[i].time, range, chart.timezone)}
+                </text>))}
+              {showBuy && (
+                <g>
+                  <line className="buy-line" x1={pad.left} x2={W - pad.right} y1={y(buyPrice)} y2={y(buyPrice)} />
+                  <text className="chart-axis" x={pad.left + 4} y={y(buyPrice) - 4}>Your buy {plain(buyPrice)}</text>
+                </g>)}
+              {points.length > 1 && <path d={area} fill="url(#chart-fill)" />}
+              {points.length > 1 && <path className="chart-line" d={line} fill="none" style={{ stroke: color }} />}
+              <circle className="chart-dot" cx={x(points.length - 1)} cy={y(last)} r="3.5" style={{ fill: color }} />
+              {hover != null && (
+                <g>
+                  <line className="cross" x1={x(hover)} x2={x(hover)} y1={pad.top} y2={pad.top + innerH} />
+                  <circle cx={x(hover)} cy={y(points[hover].close)} r="4" style={{ fill: color }} />
+                </g>)}
+            </svg>
+          </div>)}
+
+        {shown && (
+          <div className="chart-details num">
+            <div>{detailTime(shown.time, range, chart.timezone)}</div>
+            <div>
+              Close {plain(shown.close)} · Open {plain(shown.open)} · High {plain(shown.high)} · Low {plain(shown.low)}
+              {shown.volume > 0 && <> · Vol {Number(shown.volume).toLocaleString('en-IN')}</>}
+            </div>
+            <div>Period high {plain(high)} · low {plain(low)}</div>
+          </div>)}
+      </div>
+    </div>
+  );
+}
+
 // ---------- watchlists ----------
 // Named lists of symbols (the server creates a "Default" list on first use). Every symbol on any list streams
 // live prices over the same WebSocket as holdings and alerts, so prices here come from the shared `prices` map.
-function Watchlists({ call, prices, search }) {
+function Watchlists({ call, prices, search, onOpenChart }) {
   const [lists, setLists] = useState([]);
   const [selected, setSelected] = useState(null); // id of the list being shown
   const [symbol, setSymbol] = useState('');
@@ -211,7 +376,7 @@ function Watchlists({ call, prices, search }) {
                 const p = prices[item.symbol];
                 return (
                   <tr key={item.symbol}>
-                    <td>{item.symbol}</td>
+                    <td><SymbolLink symbol={item.symbol} onOpen={onOpenChart} /></td>
                     <td key={p?.tick} className={`r num ${p?.dir ? 'flash-' + p.dir : ''}`}>{p ? money(p.price) : '–'}</td>
                     <td className="r"><button type="button" className="danger" title="Remove" onClick={removeSymbol(item.symbol)}>×</button></td>
                   </tr>);
@@ -244,6 +409,7 @@ function Dashboard({ token, onLogout }) {
   const [error, setError] = useState('');
   const [trade, setTrade] = useState({ symbol: '', quantity: '', assetType: 'EQUITY' });
   const [alert, setAlert] = useState({ symbol: '', alertType: 'TARGET_PRICE', condition: 'ABOVE', value: '' });
+  const [chartFor, setChartFor] = useState(null); // { symbol, buyPrice } while a chart is open
 
   const call = useCallback(async (path, options) => {
     try { return await api(path, token, options); }
@@ -295,6 +461,12 @@ function Dashboard({ token, onLogout }) {
   const invested = rows.reduce((s, r) => s + Number(r.investedValue), 0);
   const value = rows.reduce((s, r) => s + r.value, 0);
 
+  // Opening a chart for a symbol you hold also draws your average buy price on it.
+  const openChart = (symbol) => {
+    const holding = rows.find((r) => r.symbol === symbol);
+    setChartFor({ symbol, buyPrice: holding ? Number(holding.buyPrice) : null });
+  };
+
   return (
     <div className="wrap">
       <header className="top">
@@ -320,7 +492,7 @@ function Dashboard({ token, onLogout }) {
               <thead><tr><th>Symbol</th><th className="r">Qty</th><th className="r">Avg buy</th><th className="r">Price</th><th className="r">P&amp;L</th></tr></thead>
               <tbody>{rows.map((r) => (
                 <tr key={r.symbol}>
-                  <td>{r.symbol}{r.priceStale && !r.live && <span className="stale">stale</span>}</td>
+                  <td><SymbolLink symbol={r.symbol} onOpen={openChart} />{r.priceStale && !r.live && <span className="stale">stale</span>}</td>
                   <td className="r num">{r.quantity}</td>
                   <td className="r num">{money(r.buyPrice)}</td>
                   <td key={r.live?.tick} className={`r num ${r.live?.dir ? 'flash-' + r.live.dir : ''}`}>{money(r.price)}</td>
@@ -346,11 +518,11 @@ function Dashboard({ token, onLogout }) {
             {Object.keys(prices).length === 0
               ? <p className="empty">Waiting for prices. Symbols you hold, watch or have alerts on stream here every few seconds.</p>
               : <div className="scroll"><table><tbody>{Object.entries(prices).map(([symbol, p]) => (
-                  <tr key={symbol}><td>{symbol}</td>
+                  <tr key={symbol}><td><SymbolLink symbol={symbol} onOpen={openChart} /></td>
                     <td key={p.tick} className={`r num ${p.dir ? 'flash-' + p.dir : ''}`}>{money(p.price)}</td></tr>))}
                 </tbody></table></div>}
           </section>
-          <Watchlists call={call} prices={prices} search={searchStocks} />
+          <Watchlists call={call} prices={prices} search={searchStocks} onOpenChart={openChart} />
         </div>
 
         <section className="panel" style={{ gridColumn: '1 / -1' }}>
@@ -360,7 +532,7 @@ function Dashboard({ token, onLogout }) {
               <thead><tr><th>Symbol</th><th>Type</th><th>Condition</th><th className="r">Trigger</th><th /></tr></thead>
               <tbody>{alerts.map((a) => (
                 <tr key={a.id}>
-                  <td>{a.symbol}</td><td>{a.alertType.replace('_', ' ').toLowerCase()}</td><td>{a.condition.toLowerCase()}</td>
+                  <td><SymbolLink symbol={a.symbol} onOpen={openChart} /></td><td>{a.alertType.replace('_', ' ').toLowerCase()}</td><td>{a.condition.toLowerCase()}</td>
                   <td className="r num">{a.alertType === 'PERCENTAGE_CHANGE' ? `${a.percentageThreshold}% from ${money(a.basePrice)}` : money(a.targetPrice)}</td>
                   <td className="r"><button className="danger" onClick={act(() => call(`/api/alerts/${a.id}`, { method: 'DELETE' }))}>Delete</button></td>
                 </tr>))}
@@ -381,6 +553,8 @@ function Dashboard({ token, onLogout }) {
           </form>
         </section>
       </div>
+
+      {chartFor && <ChartModal symbol={chartFor.symbol} buyPrice={chartFor.buyPrice} prices={prices} call={call} onClose={() => setChartFor(null)} />}
     </div>
   );
 }

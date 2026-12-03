@@ -3,8 +3,8 @@
 ![CI](https://github.com/KunalNagar3001/trading-intelligence-platform/actions/workflows/ci.yml/badge.svg)
 
 A Spring Boot backend for Indian equities and commodity ETFs. It streams live prices through Kafka,
-fires price alerts, keeps named watchlists, scores news sentiment, tracks portfolios with real-time P&L, and
-pushes live prices to clients over WebSocket.
+fires price alerts, keeps named watchlists, serves price charts, scores news sentiment, tracks portfolios with
+real-time P&L, and pushes live prices to clients over WebSocket.
 
 ## Architecture
 
@@ -36,6 +36,10 @@ Malformed messages go straight to a dead-letter topic.
 
 The price scheduler polls each distinct symbol once per cycle: every symbol that any user holds, has an active alert
 on, or has on a watchlist. Prices are shared; who receives them is decided per user at delivery time.
+
+Charts are separate from this pipeline: `GET /api/charts/{symbol}` reads Yahoo's chart endpoint on demand and caches
+the answer in Redis (shared by all users). It does not use `price_history`, which holds only point-in-time snapshots
+from the moment a symbol started being watched.
 
 ## Run it
 
@@ -83,7 +87,8 @@ Unit tests need no running services.
 ## Dashboard (React)
 
 A small single-page dashboard in `frontend/` (React + Vite): sign in, see your portfolio re-valued live from the
-WebSocket price stream, buy and sell, manage price alerts, and keep named watchlists with live prices.
+WebSocket price stream, buy and sell, manage price alerts, keep named watchlists with live prices, and click any symbol to open its
+price chart.
 
 ```bash
 cd frontend
@@ -117,6 +122,7 @@ disconnected (close code 1008) and never receive prices.
 | Alerts | `POST/GET /api/alerts`, `DELETE /api/alerts/{id}`: target price, stop-loss, percentage change |
 | News | `GET /api/news/feed`, `/api/news/{symbol}` |
 | Watchlists | `GET/POST /api/watchlists`, `PATCH/DELETE /api/watchlists/{id}`, `POST /api/watchlists/{id}/items`, `DELETE /api/watchlists/{id}/items/{symbol}` |
+| Charts | `GET /api/charts/{symbol}?range=1mo` (1d, 5d, 1mo, 6mo, 1y, 5y) |
 | Stock DNA | `GET /api/dna/{symbol}` |
 
 All endpoints except `/api/auth/**` and the `/ws/**` WebSocket need `Authorization: Bearer <token>`.
@@ -148,6 +154,35 @@ curl localhost:8080/api/watchlists -H "Authorization: Bearer $TOKEN"     # every
 watchlist symbols for the WebSocket, and the price schedulers include every watchlist symbol in what they poll, so no
 Kafka consumer needed to change.
 
+## Price charts
+
+`GET /api/charts/{symbol}?range=1mo` returns the price history of one symbol: for each bar a time (Unix seconds),
+open, high, low, close and volume, plus the currency, the exchange time zone, the previous close and Yahoo's latest
+price. The dashboard opens it when you click a symbol anywhere (portfolio, live prices, watchlists, alerts).
+
+| `range` | Bar size | Typical points | Cached for |
+|---|---|---|---|
+| `1d` | 5 minutes | about 75 (the last session) | 60 seconds |
+| `5d` | 15 minutes | about 125 | 60 seconds |
+| `1mo` (default) | 1 day | about 21 | 15 minutes |
+| `6mo` | 1 day | about 125 | 15 minutes |
+| `1y` | 1 day | about 250 | 15 minutes |
+| `5y` | 1 week | about 260 | 1 hour |
+
+- The data comes from Yahoo Finance's chart endpoint (the one the quote code already uses) and is cached in Redis as
+  `chart:{SYMBOL}:{range}`, shared by all users, so 100 people opening the same chart cost one Yahoo request. A Redis
+  problem never fails a request: the answer is simply fetched from Yahoo.
+- The range list is closed and the symbol is checked against a strict pattern and URL-encoded before it reaches the
+  Yahoo URL. A bad symbol, an unsupported range, or a symbol Yahoo has no data for returns `400`; Yahoo being
+  unreachable returns `503`.
+- Bars Yahoo reports without a close are dropped, and prices are rounded to two decimals.
+- On the dashboard the live WebSocket price replaces the newest bar's close, hovering shows a bar's open, high, low,
+  close and volume, and a stock you hold gets a dashed line at your average buy price.
+
+```bash
+curl "localhost:8080/api/charts/TCS.NS?range=1d" -H "Authorization: Bearer $TOKEN"
+```
+
 ## How I measured the cache
 
 `scripts/measure-quote-cache.sh` calls `GET /api/stocks/quote/{symbol}` 20 times and prints the cache
@@ -172,11 +207,15 @@ Caveat: the 120 ms figure is a single sample, not an average. Setting
   Holdings without a quote fall back to buy price and are flagged `priceStale`.
 - **Tokens cannot be revoked and carry no roles.** A login token stays valid for 24 hours (`app.jwt.expiration-ms`) and there is no logout or refresh endpoint.
 - **No integration tests yet.** Kafka, MySQL, Mongo and Redis paths are exercised manually, not in CI.
-- **The dashboard is minimal:** no charts, no news view, no allocation breakdown and no automated tests.
+- **The dashboard is minimal:** line charts only (no candlesticks or zoom), no news view, no allocation breakdown and
+  no automated tests.
 - **WebSocket auth is checked once, at connect.** A token that expires while a connection is open keeps working until the client disconnects, and each connection caches its symbol set for 10 seconds, so a new holding, alert or watchlist symbol can take that long
   to start streaming (a symbol nobody else watches also waits for the next scheduler cycle, up to 15 seconds). The upgrade request itself (`/ws/**`) is still open and any origin is allowed; only authenticated messages receive data.
 - **Watchlist limits are checked, not locked.** The 10-list, 20-symbol and 50-symbol limits are read before saving, so a
   burst of simultaneous requests could exceed one by a few. Unique keys still prevent duplicates.
 - **Live mode accepts any symbol Yahoo has a quote for,** including non-Indian listings, and the dashboard shows every
   price with a rupee sign. Restricting symbols to the `instruments` table or to `.NS` / `.BO` would fix this.
+- **Charts depend on Yahoo's unofficial endpoint,** so they are unavailable (`503`) when Yahoo is down and the cache
+  is cold. Prices are Yahoo's raw closes, not adjusted for splits and dividends, so a split shows as a drop on long
+  charts, and Yahoo keeps only a limited history of intraday bars, which is why `1d` and `5d` use 5- and 15-minute bars.
 - **Single-node setup:** Kafka replication factor is 1.
