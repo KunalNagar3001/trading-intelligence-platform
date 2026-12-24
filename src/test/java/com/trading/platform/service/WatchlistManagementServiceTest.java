@@ -313,10 +313,10 @@ class WatchlistManagementServiceTest {
 
     @Test
     void inSimulatedModeAnUnknownSymbolIsRejected() {
-        when(instruments.requireValidSymbol("FAKE123"))
-                .thenThrow(new IllegalArgumentException("Unknown or inactive symbol: FAKE123"));
+        when(instruments.requireValidSymbol("FAKE.NS"))
+                .thenThrow(new IllegalArgumentException("Unknown or inactive symbol: FAKE.NS"));
 
-        assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, "FAKE123"));
+        assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, "FAKE.NS"));
         verify(items, never()).saveAndFlush(any(WatchlistItem.class));
     }
 
@@ -361,6 +361,23 @@ class WatchlistManagementServiceTest {
         verify(items, never()).saveAndFlush(any(WatchlistItem.class));
     }
 
+    @Test
+    void addSymbolRejectsListingsThatAreNotIndianBeforeAnyLookup() {
+        ReflectionTestUtils.setField(service, "marketDataMode", "live");
+        for (String foreign : new String[]{"INFY", "AAPL", "^NSEI", "GC=F", "TCS.NS?x=1"}) {
+            assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, foreign), "symbol: " + foreign);
+        }
+        verify(market, never()).getQuote(anyString());
+        verify(items, never()).saveAndFlush(any(WatchlistItem.class));
+    }
+
+    @Test
+    void addSymbolAcceptsABseListing() {
+        WatchlistItemResponse response = service.addSymbol(EMAIL, LIST_ID, "500325.bo");
+
+        assertEquals("500325.BO", response.symbol());
+    }
+
     // ---------------------------------------------------------------- removeSymbol
 
     @Test
@@ -381,6 +398,16 @@ class WatchlistManagementServiceTest {
     void removeSymbolFromAListThatIsNotYoursLooksLikeItDoesNotExist() {
         assertThrows(WatchlistNotFoundException.class, () -> service.removeSymbol(EMAIL, 99L, "SBIN.NS"));
         verify(items, never()).deleteByWatchlistIdAndSymbol(anyLong(), anyString());
+    }
+
+    @Test
+    void anOldEntryInAnotherListingCanStillBeRemoved() {
+        // Added before the rule existed. Removing must keep working so the user is never stuck with it.
+        when(items.deleteByWatchlistIdAndSymbol(LIST_ID, "INFY")).thenReturn(1L);
+
+        service.removeSymbol(EMAIL, LIST_ID, "infy");
+
+        verify(items).deleteByWatchlistIdAndSymbol(LIST_ID, "INFY");
     }
 
     // ---------------------------------------------------------------- helpers

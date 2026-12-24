@@ -1,0 +1,319 @@
+diff --git a/README.md b/README.md
+index 6030641..17db8f7 100644
+--- a/README.md
++++ b/README.md
+@@ -129,2 +129,12 @@ All endpoints except `/api/auth/**` and the `/ws/**` WebSocket need `Authorizati
+ 
++## Symbols
++
++The platform is built for Indian markets and shows every price in rupees, so only **NSE (`.NS`) and BSE (`.BO`)
++listings** can be bought, put on an alert or a watchlist, or charted: `TCS.NS`, `M&M.NS`, `BAJAJ-AUTO.NS`,
++`500325.BO`. Anything else (`INFY`, the US listing quoted in dollars, `AAPL`, `^NSEI`, `GC=F`) is rejected with `400`
++and the message "Only Indian listings are supported". The rule lives in one class, `SymbolPolicy`, so every feature
++applies it the same way, and the dashboard's search suggestions only offer symbols that pass it. After that rule, live
++mode still checks that Yahoo has a quote for the symbol, and simulated mode that it is in the `instruments` table.
++Selling a holding, or removing a watchlist symbol, never applies the rule, so an old entry can always be cleared.
++
+ ## Watchlists
+@@ -144,3 +154,3 @@ to buy it or set an alert.
+ ```bash
+-# create a list, then add a symbol (symbols are upper-cased and checked against Yahoo / the instruments table)
++# create a list, then add a symbol (symbols are upper-cased, must end in .NS or .BO, and are checked against Yahoo / the instruments table)
+ curl -X POST localhost:8080/api/watchlists -H "Authorization: Bearer $TOKEN" \
+@@ -174,4 +184,4 @@ price. The dashboard opens it when you click a symbol anywhere (portfolio, live
+   problem never fails a request: the answer is simply fetched from Yahoo.
+-- The range list is closed and the symbol is checked against a strict pattern and URL-encoded before it reaches the
+-  Yahoo URL. A bad symbol, an unsupported range, or a symbol Yahoo has no data for returns `400`; Yahoo being
++- The range list is closed, and the symbol must be an NSE or BSE listing (see Symbols below) before it is URL-encoded
++  into the Yahoo URL. A bad symbol, an unsupported range, or a symbol Yahoo has no data for returns `400`; Yahoo being
+   unreachable returns `503`.
+@@ -215,4 +225,6 @@ Caveat: the 120 ms figure is a single sample, not an average. Setting
+   burst of simultaneous requests could exceed one by a few. Unique keys still prevent duplicates.
+-- **Live mode accepts any symbol Yahoo has a quote for,** including non-Indian listings, and the dashboard shows every
+-  price with a rupee sign. Restricting symbols to the `instruments` table or to `.NS` / `.BO` would fix this.
++- **The symbol rule is a format check, not a list.** Any `.NS` or `.BO` symbol is accepted if Yahoo has a quote for it,
++  even a misspelled or thinly traded one. Indices (`^NSEI`), commodities (`GC=F`) and foreign listings are rejected,
++  so they cannot be charted either. Rows saved before the rule existed (for example a US `INFY`) stay in the database;
++  they can still be sold or removed, but not added again.
+ - **Charts depend on Yahoo's unofficial endpoint,** so they are unavailable (`503`) when Yahoo is down and the cache
+diff --git a/src/main/java/com/trading/platform/service/AlertService.java b/src/main/java/com/trading/platform/service/AlertService.java
+index b292db1..9af475f 100644
+--- a/src/main/java/com/trading/platform/service/AlertService.java
++++ b/src/main/java/com/trading/platform/service/AlertService.java
+@@ -42,3 +42,3 @@ public class AlertService {
+ 
+-        String symbol = request.getSymbol().toUpperCase();
++        String symbol = SymbolPolicy.requireIndianListing(request.getSymbol());
+ 
+diff --git a/src/main/java/com/trading/platform/service/ChartService.java b/src/main/java/com/trading/platform/service/ChartService.java
+index f125a28..d04534a 100644
+--- a/src/main/java/com/trading/platform/service/ChartService.java
++++ b/src/main/java/com/trading/platform/service/ChartService.java
+@@ -16,4 +16,2 @@ import java.nio.charset.StandardCharsets;
+ import java.time.Duration;
+-import java.util.Locale;
+-import java.util.regex.Pattern;
+ 
+@@ -29,4 +27,2 @@ public class ChartService {
+     private static final String KEY_PREFIX = "chart:";
+-    // Yahoo symbols such as TCS.NS, M&M.NS, ^NSEI, GC=F. The symbol goes into a URL, so nothing else is allowed.
+-    private static final Pattern SYMBOL = Pattern.compile("^[A-Z0-9][A-Z0-9.&=^-]{0,31}$");
+ 
+@@ -50,3 +46,4 @@ public class ChartService {
+     public ChartResponse getChart(String rawSymbol, String rawRange) {
+-        String symbol = normaliseSymbol(rawSymbol);
++        // The policy also guarantees nothing but letters, digits, & and - reaches the Yahoo URL.
++        String symbol = SymbolPolicy.requireIndianListing(rawSymbol);
+         ChartRange range = ChartRange.fromParam(rawRange);
+@@ -82,13 +79,2 @@ public class ChartService {
+ 
+-    private static String normaliseSymbol(String rawSymbol) {
+-        if (rawSymbol == null || rawSymbol.isBlank()) {
+-            throw new IllegalArgumentException("symbol is required");
+-        }
+-        String symbol = rawSymbol.trim().toUpperCase(Locale.ROOT);
+-        if (!SYMBOL.matcher(symbol).matches()) {
+-            throw new IllegalArgumentException("Invalid symbol");
+-        }
+-        return symbol;
+-    }
+-
+     private ChartResponse readCache(String key) {
+diff --git a/src/main/java/com/trading/platform/service/MarketDataService.java b/src/main/java/com/trading/platform/service/MarketDataService.java
+index 47bf8f8..4963fcc 100644
+--- a/src/main/java/com/trading/platform/service/MarketDataService.java
++++ b/src/main/java/com/trading/platform/service/MarketDataService.java
+@@ -66,3 +66,3 @@ public class MarketDataService {
+                 String type = q.path("quoteType").asText("EQUITY");
+-                if (symbol == null) continue;
++                if (symbol == null || !SymbolPolicy.isIndianListing(symbol)) continue; // only NSE and BSE listings
+                 if (!type.equals("EQUITY") && !type.equals("ETF")) continue; // skip options/futures/currencies
+diff --git a/src/main/java/com/trading/platform/service/PortfolioService.java b/src/main/java/com/trading/platform/service/PortfolioService.java
+index e9be5e7..fae5cb6 100644
+--- a/src/main/java/com/trading/platform/service/PortfolioService.java
++++ b/src/main/java/com/trading/platform/service/PortfolioService.java
+@@ -139,3 +139,3 @@ public class PortfolioService {
+         Long userId = getUserIdFromEmail(email);
+-        String symbol = normalizeSymbol(request.getSymbol());
++        String symbol = SymbolPolicy.requireIndianListing(request.getSymbol());
+         requirePositiveQuantity(request.getQuantity());
+diff --git a/src/main/java/com/trading/platform/service/SymbolPolicy.java b/src/main/java/com/trading/platform/service/SymbolPolicy.java
+new file mode 100644
+index 0000000..e2dce0a
+--- /dev/null
++++ b/src/main/java/com/trading/platform/service/SymbolPolicy.java
+@@ -0,0 +1,41 @@
++package com.trading.platform.service;
++
++import java.util.Locale;
++import java.util.regex.Pattern;
++
++/**
++ * Which symbols the platform accepts. It is a platform for Indian markets (NSE and BSE), and every price is
++ * shown in rupees, so only Indian listings may be bought, put on an alert or a watchlist, or charted. Yahoo
++ * also knows foreign listings (for example the US-listed INFY, quoted in dollars) and would happily quote
++ * them, so the rule is stated once, here, and every feature uses it. It has no dependencies, so it is a
++ * plain class with static methods.
++ */
++public final class SymbolPolicy {
++
++    // TCS.NS, M&M.NS, BAJAJ-AUTO.NS, and BSE codes such as 500325.BO. Always at most 27 characters.
++    private static final Pattern INDIAN_LISTING = Pattern.compile("^[A-Z0-9][A-Z0-9&-]{0,23}\\.(NS|BO)$");
++
++    private SymbolPolicy() {}
++
++    /**
++     * Trims and upper-cases the symbol and returns it, or throws.
++     *
++     * @throws IllegalArgumentException when the symbol is missing or is not an NSE (.NS) or BSE (.BO) listing
++     */
++    public static String requireIndianListing(String rawSymbol) {
++        if (rawSymbol == null || rawSymbol.isBlank()) {
++            throw new IllegalArgumentException("symbol is required");
++        }
++        String symbol = rawSymbol.trim().toUpperCase(Locale.ROOT);
++        if (!INDIAN_LISTING.matcher(symbol).matches()) {
++            throw new IllegalArgumentException(
++                    "Only Indian listings are supported. Use an NSE (.NS) or BSE (.BO) symbol such as TCS.NS");
++        }
++        return symbol;
++    }
++
++    /** The same rule as a yes or no, for filtering lists (for example search suggestions). */
++    public static boolean isIndianListing(String symbol) {
++        return symbol != null && INDIAN_LISTING.matcher(symbol.trim().toUpperCase(Locale.ROOT)).matches();
++    }
++}
+diff --git a/src/main/java/com/trading/platform/service/WatchlistManagementService.java b/src/main/java/com/trading/platform/service/WatchlistManagementService.java
+index c0a6e20..1dcf0c9 100644
+--- a/src/main/java/com/trading/platform/service/WatchlistManagementService.java
++++ b/src/main/java/com/trading/platform/service/WatchlistManagementService.java
+@@ -140,3 +140,3 @@ public class WatchlistManagementService {
+         Watchlist list = ownedList(userId, watchlistId);
+-        String symbol = normaliseSymbol(rawSymbol);
++        String symbol = SymbolPolicy.requireIndianListing(rawSymbol);
+ 
+diff --git a/src/test/java/com/trading/platform/service/ChartServiceTest.java b/src/test/java/com/trading/platform/service/ChartServiceTest.java
+index 3cb7ad1..9576e02 100644
+--- a/src/test/java/com/trading/platform/service/ChartServiceTest.java
++++ b/src/test/java/com/trading/platform/service/ChartServiceTest.java
+@@ -125,3 +125,3 @@ class ChartServiceTest {
+     void badSymbolsAreRejectedBeforeAnyNetworkCall() {
+-        for (String bad : new String[]{null, "", "   ", "../etc", "A B", "TCS.NS?x=1", "TCS/NS", "a".repeat(40)}) {
++        for (String bad : new String[]{null, "", "   ", "../etc", "A B", "TCS.NS?x=1", "TCS/NS", "a".repeat(40), "INFY", "AAPL", "^NSEI", "GC=F"}) {
+             assertThrows(IllegalArgumentException.class, () -> service.getChart(bad, "1mo"), "symbol: " + bad);
+diff --git a/src/test/java/com/trading/platform/service/PortfolioServiceTest.java b/src/test/java/com/trading/platform/service/PortfolioServiceTest.java
+index 276d0e0..2878a41 100644
+--- a/src/test/java/com/trading/platform/service/PortfolioServiceTest.java
++++ b/src/test/java/com/trading/platform/service/PortfolioServiceTest.java
+@@ -111,2 +111,24 @@ class PortfolioServiceTest {
+ 
++    @Test
++    void buyingAListingThatIsNotIndianIsRejectedBeforeAnythingIsLookedUp() {
++        for (String foreign : new String[]{"INFY", "AAPL", "^NSEI", "GC=F", "", null}) {
++            assertThrows(IllegalArgumentException.class, () -> service.buyStock(EMAIL, buy(foreign, 1)), "symbol: " + foreign);
++        }
++        verifyNoInteractions(marketDataService, transactionRepository);
++        verify(holdingRepository, never()).save(any(Holding.class));
++    }
++
++    @Test
++    void aHoldingInAnotherListingCanStillBeSold() {
++        // Bought before the rule existed. Selling must keep working so the user is never stuck with it.
++        livePrice("INFY", "13.02");
++        Holding old = holding("INFY", "EQUITY", 5, "10.00");
++        when(holdingRepository.findByUserIdAndSymbol(USER_ID, "INFY")).thenReturn(Optional.of(old));
++
++        Transaction tx = service.sellStock(EMAIL, sell("INFY", 5));
++
++        assertEquals(Transaction.TransactionType.SELL, tx.getType());
++        verify(holdingRepository).delete(old);
++    }
++
+     @Test
+diff --git a/src/test/java/com/trading/platform/service/SymbolPolicyTest.java b/src/test/java/com/trading/platform/service/SymbolPolicyTest.java
+new file mode 100644
+index 0000000..b16da90
+--- /dev/null
++++ b/src/test/java/com/trading/platform/service/SymbolPolicyTest.java
+@@ -0,0 +1,73 @@
++package com.trading.platform.service;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class SymbolPolicyTest {
++
++    @Test
++    void acceptsNseAndBseListings() {
++        for (String symbol : new String[]{"TCS.NS", "M&M.NS", "BAJAJ-AUTO.NS", "L&TFH.NS", "GOLDBEES.NS", "500325.BO", "RELIANCE.BO"}) {
++            assertEquals(symbol, SymbolPolicy.requireIndianListing(symbol));
++        }
++    }
++
++    @Test
++    void trimsAndUpperCasesTheSymbol() {
++        assertEquals("TCS.NS", SymbolPolicy.requireIndianListing("  tcs.ns "));
++        assertEquals("500325.BO", SymbolPolicy.requireIndianListing("500325.bo"));
++    }
++
++    @Test
++    void rejectsListingsThatAreNotIndian() {
++        for (String foreign : new String[]{"INFY", "AAPL", "INFY.L", "SAP.DE", "7203.T", "^NSEI", "GC=F", "BTC-USD", "EURINR=X"}) {
++            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
++                    () -> SymbolPolicy.requireIndianListing(foreign), "symbol: " + foreign);
++            assertTrue(ex.getMessage().contains("Only Indian listings"), foreign);
++        }
++    }
++
++    @Test
++    void rejectsMissingAndBlankSymbolsWithADifferentMessage() {
++        for (String missing : new String[]{null, "", "   "}) {
++            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
++                    () -> SymbolPolicy.requireIndianListing(missing));
++            assertEquals("symbol is required", ex.getMessage());
++        }
++    }
++
++    @Test
++    void rejectsAnythingThatCouldChangeAUrl() {
++        for (String bad : new String[]{"TCS.NS?x=1", "../etc.NS", "TCS.NS/../x", "TCS.NS&x=1", "A B.NS", "TCS .NS", "%2e.NS", "TCS.NS#top"}) {
++            assertThrows(IllegalArgumentException.class, () -> SymbolPolicy.requireIndianListing(bad), "symbol: " + bad);
++        }
++    }
++
++    @Test
++    void limitsTheLengthOfTheName() {
++        assertEquals("A".repeat(24) + ".NS", SymbolPolicy.requireIndianListing("A".repeat(24) + ".NS"));
++        assertThrows(IllegalArgumentException.class, () -> SymbolPolicy.requireIndianListing("A".repeat(25) + ".NS"));
++    }
++
++    @Test
++    void rejectsAnEmptyNameOrOneThatStartsWithASymbol() {
++        for (String bad : new String[]{".NS", ".BO", "-ABC.NS", "&M.NS"}) {
++            assertThrows(IllegalArgumentException.class, () -> SymbolPolicy.requireIndianListing(bad), "symbol: " + bad);
++        }
++    }
++
++    @Test
++    void isIndianListingIsTheSameRuleAsAYesOrNo() {
++        assertTrue(SymbolPolicy.isIndianListing("TCS.NS"));
++        assertTrue(SymbolPolicy.isIndianListing("  tcs.ns "));
++        assertTrue(SymbolPolicy.isIndianListing("500325.BO"));
++        assertFalse(SymbolPolicy.isIndianListing("INFY"));
++        assertFalse(SymbolPolicy.isIndianListing("TCS.NS?x=1"));
++        assertFalse(SymbolPolicy.isIndianListing(""));
++        assertFalse(SymbolPolicy.isIndianListing(null));
++    }
++}
+diff --git a/src/test/java/com/trading/platform/service/WatchlistManagementServiceTest.java b/src/test/java/com/trading/platform/service/WatchlistManagementServiceTest.java
+index e5e778a..3c2084c 100644
+--- a/src/test/java/com/trading/platform/service/WatchlistManagementServiceTest.java
++++ b/src/test/java/com/trading/platform/service/WatchlistManagementServiceTest.java
+@@ -315,6 +315,6 @@ class WatchlistManagementServiceTest {
+     void inSimulatedModeAnUnknownSymbolIsRejected() {
+-        when(instruments.requireValidSymbol("FAKE123"))
+-                .thenThrow(new IllegalArgumentException("Unknown or inactive symbol: FAKE123"));
++        when(instruments.requireValidSymbol("FAKE.NS"))
++                .thenThrow(new IllegalArgumentException("Unknown or inactive symbol: FAKE.NS"));
+ 
+-        assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, "FAKE123"));
++        assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, "FAKE.NS"));
+         verify(items, never()).saveAndFlush(any(WatchlistItem.class));
+@@ -363,2 +363,19 @@ class WatchlistManagementServiceTest {
+ 
++    @Test
++    void addSymbolRejectsListingsThatAreNotIndianBeforeAnyLookup() {
++        ReflectionTestUtils.setField(service, "marketDataMode", "live");
++        for (String foreign : new String[]{"INFY", "AAPL", "^NSEI", "GC=F", "TCS.NS?x=1"}) {
++            assertThrows(IllegalArgumentException.class, () -> service.addSymbol(EMAIL, LIST_ID, foreign), "symbol: " + foreign);
++        }
++        verify(market, never()).getQuote(anyString());
++        verify(items, never()).saveAndFlush(any(WatchlistItem.class));
++    }
++
++    @Test
++    void addSymbolAcceptsABseListing() {
++        WatchlistItemResponse response = service.addSymbol(EMAIL, LIST_ID, "500325.bo");
++
++        assertEquals("500325.BO", response.symbol());
++    }
++
+     // ---------------------------------------------------------------- removeSymbol
+@@ -385,2 +402,12 @@ class WatchlistManagementServiceTest {
+ 
++    @Test
++    void anOldEntryInAnotherListingCanStillBeRemoved() {
++        // Added before the rule existed. Removing must keep working so the user is never stuck with it.
++        when(items.deleteByWatchlistIdAndSymbol(LIST_ID, "INFY")).thenReturn(1L);
++
++        service.removeSymbol(EMAIL, LIST_ID, "infy");
++
++        verify(items).deleteByWatchlistIdAndSymbol(LIST_ID, "INFY");
++    }
++
+     // ---------------------------------------------------------------- helpers

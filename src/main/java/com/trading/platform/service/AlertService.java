@@ -40,7 +40,7 @@ public class AlertService {
                 .orElseThrow(() -> new UserNotFoundException("User not found"))
                 .getId();
 
-        String symbol = request.getSymbol().toUpperCase();
+        String symbol = SymbolPolicy.requireIndianListing(request.getSymbol());
 
         if ("live".equals(marketDataMode)) {
             marketDataService.getQuote(symbol)

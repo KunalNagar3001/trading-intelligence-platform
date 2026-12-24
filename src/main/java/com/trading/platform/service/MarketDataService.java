@@ -64,7 +64,7 @@ public class MarketDataService {
             for (JsonNode q : quotes) {
                 String symbol = q.path("symbol").asText(null);
                 String type = q.path("quoteType").asText("EQUITY");
-                if (symbol == null) continue;
+                if (symbol == null || !SymbolPolicy.isIndianListing(symbol)) continue; // only NSE and BSE listings
                 if (!type.equals("EQUITY") && !type.equals("ETF")) continue; // skip options/futures/currencies
 
                 String name = q.path("shortname").asText(q.path("longname").asText(symbol));
