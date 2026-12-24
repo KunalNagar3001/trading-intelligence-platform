@@ -123,7 +123,7 @@ class ChartServiceTest {
 
     @Test
     void badSymbolsAreRejectedBeforeAnyNetworkCall() {
-        for (String bad : new String[]{null, "", "   ", "../etc", "A B", "TCS.NS?x=1", "TCS/NS", "a".repeat(40)}) {
+        for (String bad : new String[]{null, "", "   ", "../etc", "A B", "TCS.NS?x=1", "TCS/NS", "a".repeat(40), "INFY", "AAPL", "^NSEI", "GC=F"}) {
             assertThrows(IllegalArgumentException.class, () -> service.getChart(bad, "1mo"), "symbol: " + bad);
         }
         verify(service, never()).download(anyString());

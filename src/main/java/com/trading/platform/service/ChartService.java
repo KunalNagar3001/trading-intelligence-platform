@@ -14,8 +14,6 @@ import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Locale;
-import java.util.regex.Pattern;
 
 /**
  * Price history for the dashboard chart, read from Yahoo's chart endpoint (the same endpoint
@@ -27,8 +25,6 @@ public class ChartService {
 
     private static final Logger log = LoggerFactory.getLogger(ChartService.class);
     private static final String KEY_PREFIX = "chart:";
-    // Yahoo symbols such as TCS.NS, M&M.NS, ^NSEI, GC=F. The symbol goes into a URL, so nothing else is allowed.
-    private static final Pattern SYMBOL = Pattern.compile("^[A-Z0-9][A-Z0-9.&=^-]{0,31}$");
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
@@ -48,7 +44,8 @@ public class ChartService {
      * @throws ChartUnavailableException   Yahoo could not be reached or answered with an error (503)
      */
     public ChartResponse getChart(String rawSymbol, String rawRange) {
-        String symbol = normaliseSymbol(rawSymbol);
+        // The policy also guarantees nothing but letters, digits, & and - reaches the Yahoo URL.
+        String symbol = SymbolPolicy.requireIndianListing(rawSymbol);
         ChartRange range = ChartRange.fromParam(rawRange);
         String key = KEY_PREFIX + symbol + ":" + range.param();
 
@@ -78,17 +75,6 @@ public class ChartService {
             log.warn("Yahoo chart request failed: {}", e.getMessage());
             throw new ChartUnavailableException("Market data is temporarily unavailable");
         }
-    }
-
-    private static String normaliseSymbol(String rawSymbol) {
-        if (rawSymbol == null || rawSymbol.isBlank()) {
-            throw new IllegalArgumentException("symbol is required");
-        }
-        String symbol = rawSymbol.trim().toUpperCase(Locale.ROOT);
-        if (!SYMBOL.matcher(symbol).matches()) {
-            throw new IllegalArgumentException("Invalid symbol");
-        }
-        return symbol;
     }
 
     private ChartResponse readCache(String key) {

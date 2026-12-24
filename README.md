@@ -127,6 +127,16 @@ disconnected (close code 1008) and never receive prices.
 
 All endpoints except `/api/auth/**` and the `/ws/**` WebSocket need `Authorization: Bearer <token>`.
 
+## Symbols
+
+The platform is built for Indian markets and shows every price in rupees, so only **NSE (`.NS`) and BSE (`.BO`)
+listings** can be bought, put on an alert or a watchlist, or charted: `TCS.NS`, `M&M.NS`, `BAJAJ-AUTO.NS`,
+`500325.BO`. Anything else (`INFY`, the US listing quoted in dollars, `AAPL`, `^NSEI`, `GC=F`) is rejected with `400`
+and the message "Only Indian listings are supported". The rule lives in one class, `SymbolPolicy`, so every feature
+applies it the same way, and the dashboard's search suggestions only offer symbols that pass it. After that rule, live
+mode still checks that Yahoo has a quote for the symbol, and simulated mode that it is in the `instruments` table.
+Selling a holding, or removing a watchlist symbol, never applies the rule, so an old entry can always be cleared.
+
 ## Watchlists
 
 A user can keep several named lists of symbols to follow. Every symbol on any list streams live prices, with no need
@@ -142,7 +152,7 @@ to buy it or set an alert.
   list, `400` for a blank or too long name, an unknown symbol, or deleting the default list.
 
 ```bash
-# create a list, then add a symbol (symbols are upper-cased and checked against Yahoo / the instruments table)
+# create a list, then add a symbol (symbols are upper-cased, must end in .NS or .BO, and are checked against Yahoo / the instruments table)
 curl -X POST localhost:8080/api/watchlists -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"name": "Banking"}'
 curl -X POST localhost:8080/api/watchlists/2/items -H "Authorization: Bearer $TOKEN" \
@@ -172,8 +182,8 @@ price. The dashboard opens it when you click a symbol anywhere (portfolio, live 
 - The data comes from Yahoo Finance's chart endpoint (the one the quote code already uses) and is cached in Redis as
   `chart:{SYMBOL}:{range}`, shared by all users, so 100 people opening the same chart cost one Yahoo request. A Redis
   problem never fails a request: the answer is simply fetched from Yahoo.
-- The range list is closed and the symbol is checked against a strict pattern and URL-encoded before it reaches the
-  Yahoo URL. A bad symbol, an unsupported range, or a symbol Yahoo has no data for returns `400`; Yahoo being
+- The range list is closed, and the symbol must be an NSE or BSE listing (see Symbols below) before it is URL-encoded
+  into the Yahoo URL. A bad symbol, an unsupported range, or a symbol Yahoo has no data for returns `400`; Yahoo being
   unreachable returns `503`.
 - Bars Yahoo reports without a close are dropped, and prices are rounded to two decimals.
 - On the dashboard the live WebSocket price replaces the newest bar's close, hovering shows a bar's open, high, low,
@@ -213,8 +223,10 @@ Caveat: the 120 ms figure is a single sample, not an average. Setting
   to start streaming (a symbol nobody else watches also waits for the next scheduler cycle, up to 15 seconds). The upgrade request itself (`/ws/**`) is still open and any origin is allowed; only authenticated messages receive data.
 - **Watchlist limits are checked, not locked.** The 10-list, 20-symbol and 50-symbol limits are read before saving, so a
   burst of simultaneous requests could exceed one by a few. Unique keys still prevent duplicates.
-- **Live mode accepts any symbol Yahoo has a quote for,** including non-Indian listings, and the dashboard shows every
-  price with a rupee sign. Restricting symbols to the `instruments` table or to `.NS` / `.BO` would fix this.
+- **The symbol rule is a format check, not a list.** Any `.NS` or `.BO` symbol is accepted if Yahoo has a quote for it,
+  even a misspelled or thinly traded one. Indices (`^NSEI`), commodities (`GC=F`) and foreign listings are rejected,
+  so they cannot be charted either. Rows saved before the rule existed (for example a US `INFY`) stay in the database;
+  they can still be sold or removed, but not added again.
 - **Charts depend on Yahoo's unofficial endpoint,** so they are unavailable (`503`) when Yahoo is down and the cache
   is cold. Prices are Yahoo's raw closes, not adjusted for splits and dividends, so a split shows as a drop on long
   charts, and Yahoo keeps only a limited history of intraday bars, which is why `1d` and `5d` use 5- and 15-minute bars.

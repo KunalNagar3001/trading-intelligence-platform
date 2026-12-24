@@ -137,7 +137,7 @@ public class PortfolioService {
     @Transactional
     public Holding buyStock(String email, BuyRequest request) {
         Long userId = getUserIdFromEmail(email);
-        String symbol = normalizeSymbol(request.getSymbol());
+        String symbol = SymbolPolicy.requireIndianListing(request.getSymbol());
         requirePositiveQuantity(request.getQuantity());
 
         BigDecimal livePrice = getLivePrice(symbol);

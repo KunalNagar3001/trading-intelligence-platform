@@ -110,6 +110,28 @@ class PortfolioServiceTest {
     // ----------------------------------------------------------------- sell
 
     @Test
+    void buyingAListingThatIsNotIndianIsRejectedBeforeAnythingIsLookedUp() {
+        for (String foreign : new String[]{"INFY", "AAPL", "^NSEI", "GC=F", "", null}) {
+            assertThrows(IllegalArgumentException.class, () -> service.buyStock(EMAIL, buy(foreign, 1)), "symbol: " + foreign);
+        }
+        verifyNoInteractions(marketDataService, transactionRepository);
+        verify(holdingRepository, never()).save(any(Holding.class));
+    }
+
+    @Test
+    void aHoldingInAnotherListingCanStillBeSold() {
+        // Bought before the rule existed. Selling must keep working so the user is never stuck with it.
+        livePrice("INFY", "13.02");
+        Holding old = holding("INFY", "EQUITY", 5, "10.00");
+        when(holdingRepository.findByUserIdAndSymbol(USER_ID, "INFY")).thenReturn(Optional.of(old));
+
+        Transaction tx = service.sellStock(EMAIL, sell("INFY", 5));
+
+        assertEquals(Transaction.TransactionType.SELL, tx.getType());
+        verify(holdingRepository).delete(old);
+    }
+
+    @Test
     void sellingMoreThanHeldIsRejectedAndNothingChanges() {
         when(holdingRepository.findByUserIdAndSymbol(USER_ID, INFY))
                 .thenReturn(Optional.of(holding(INFY, "EQUITY", 5, "100.00")));

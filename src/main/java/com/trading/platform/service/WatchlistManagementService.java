@@ -138,7 +138,7 @@ public class WatchlistManagementService {
     public WatchlistItemResponse addSymbol(String email, Long watchlistId, String rawSymbol) {
         Long userId = userIdFor(email);
         Watchlist list = ownedList(userId, watchlistId);
-        String symbol = normaliseSymbol(rawSymbol);
+        String symbol = SymbolPolicy.requireIndianListing(rawSymbol);
 
         // Cheap database checks first, the network call last.
         if (watchlistItemRepository.existsByWatchlistIdAndSymbol(list.getId(), symbol)) {
